@@ -93,8 +93,16 @@ async function nativeDownload(job, url, filename, signal, report) {
     if (response?.error || !response) throw new Error(response?.error || '浏览器下载器未响应。');
     return response.data;
   };
-  await send('download-native-start', { url, filename });
+  await send('download-native-start', { url });
   try {
+    signal.throwIfAborted();
+    // A per-file download attribute retains the title even when another
+    // extension observes filename events and calls suggest() without a name.
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.append(link);
+    try { link.click(); } finally { link.remove(); }
     while (true) {
       signal.throwIfAborted();
       const item = await send('download-native-status');
@@ -147,7 +155,7 @@ async function selectDouyinSource(direct, id, signal, maxHeight) {
         needsReferer = true;
         await verify(url);
       }
-      return { url, needsReferer };
+      return url;
     } catch (error) {
       signal.throwIfAborted();
       if (![401, 403, 404, 410].includes(error.status)) throw error;
@@ -169,8 +177,7 @@ async function writeVideo(job, signal) {
   let choice = youtube ? undefined : await choose(job.candidate, maxHeight, signal);
   const platform = job.candidate.site === 'bilibili' ? bilibiliDownload
     : job.candidate.site === 'douyin-replay' ? douyinDownload : undefined;
-  let needsReferer = Boolean(platform?.referer);
-  if (needsReferer) await useSiteReferer(job.id, [choice.direct?.url, choice.video?.url, choice.audio?.url].filter(Boolean));
+  if (platform?.referer) await useSiteReferer(job.id, [choice.direct?.url, choice.video?.url, choice.audio?.url].filter(Boolean));
 
   let mux;
   let scratchName;
@@ -189,9 +196,7 @@ async function writeVideo(job, signal) {
     if (direct) {
       checkSize(direct.bytes || 0);
       if (job.candidate.site === 'douyin-video' && douyinDownload.accepts(direct.url)) {
-        const source = await selectDouyinSource(direct, job.id, signal, maxHeight);
-        direct = { ...direct, url: source.url };
-        needsReferer = source.needsReferer;
+        direct = { ...direct, url: await selectDouyinSource(direct, job.id, signal, maxHeight) };
       } else {
         const hasAudio = await checkDirect(direct.url, signal, maxHeight);
         if (job.candidate.requiresAudio && !hasAudio) {
@@ -204,9 +209,6 @@ async function writeVideo(job, signal) {
     signal.throwIfAborted();
     const filename = direct ? chromeFilename(job.title, direct.url, direct.mime)
       : safeFilename(job.title) + '.' + mux.extension;
-    if (direct && !maxMiB && !needsReferer) {
-      return await nativeDownload(job, direct.url, filename, signal, report);
-    }
     scratchRoot ??= await navigator.storage.getDirectory();
     scratchName ??= 'browser-download-' + job.id;
     const scratch = await scratchRoot.getDirectoryHandle(scratchName, { create: true });

@@ -75,6 +75,23 @@ try {
 
   await writeFile(path.join(media, 'live.m3u8'), '#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\nreplay0.ts\n');
   await cp(new URL('../dist', import.meta.url), dist, { recursive: true });
+  const observer = path.join(scratch, 'filename-observer');
+  await mkdir(observer);
+  await writeFile(path.join(observer, 'manifest.json'), JSON.stringify({
+    manifest_version: 3, name: 'Filename observer fixture', version: '1.0', permissions: ['downloads'],
+    background: { service_worker: 'observer.js' },
+  }));
+  // Match a second downloader: it names its own registered URLs and calls
+  // suggest() without arguments for all other downloads (as CocoCut does).
+  await writeFile(path.join(observer, 'observer.js'), `
+    globalThis.names = new Map();
+    chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
+      const filename = names.get(item.url);
+      names.delete(item.url);
+      if (filename) suggest({ filename, conflictAction: 'uniquify' });
+      else suggest();
+    });
+  `);
   let delaySegments = false;
   let failNextReplaySegment = false;
   let breakNextReplayBody = false;
@@ -163,12 +180,14 @@ try {
   const launch = () => chromium.launchPersistentContext(profile, {
     channel: 'chromium', executablePath: process.env.WEB_VIDEO_CHROME || undefined,
     headless: true, acceptDownloads: true, downloadsPath: media,
-    args: ['--disable-extensions-except=' + dist, '--load-extension=' + dist, '--no-proxy-server',
+    args: ['--disable-extensions-except=' + dist + ',' + observer, '--load-extension=' + dist + ',' + observer, '--no-proxy-server',
       '--ignore-certificate-errors',
       '--host-resolver-rules=MAP x.com 127.0.0.1, MAP video.twimg.com 127.0.0.1, MAP v26-web.douyinvod.com 127.0.0.1'],
   });
   browser = await launch();
-  let worker = browser.serviceWorkers()[0] ?? await browser.waitForEvent('serviceworker', { timeout: 10000 });
+  const backgroundWorker = script => browser.serviceWorkers().find(worker => worker.url().endsWith('/' + script))
+    ?? browser.waitForEvent('serviceworker', { predicate: worker => worker.url().endsWith('/' + script), timeout: 10000 });
+  let worker = await backgroundWorker('background.js');
   const extension = new URL(worker.url()).origin;
   const prefix = worker.url().replace(/background\.js$/, '');
   assert.ok(prefix.startsWith('chrome-extension://'), extension);
@@ -427,7 +446,7 @@ try {
   prefs.download.default_directory = changedDirectory;
   await writeFile(preferences, JSON.stringify(prefs));
   browser = await launch();
-  worker = browser.serviceWorkers()[0] ?? await browser.waitForEvent('serviceworker', { timeout: 10000 });
+  worker = await backgroundWorker('background.js');
   videoPage = browser.pages()[0];
   await (await browser.newCDPSession(videoPage)).send('Browser.setDownloadBehavior', { behavior: 'default' });
   options = await browser.newPage();
@@ -725,6 +744,43 @@ try {
     verify(saved.filename, seconds);
   }
   console.log('两场抖音回放跨页并行、来源设置互不清除、完整双轨保存及全局进行中/本页已结束显示通过。');
+
+  await writeFile(path.join(media, 'foreign.txt'), 'filename compatibility fixture');
+  const otherWorker = await backgroundWorker('observer.js');
+  const foreignDownload = await otherWorker.evaluate(async url => {
+    names.set(url, '其他插件文件.txt');
+    return chrome.downloads.download({ url, filename: '其他插件文件.txt', conflictAction: 'uniquify', saveAs: false });
+  }, origin + '/foreign.txt?normal=1');
+  await videoPage.goto(origin + '/page?mode=missing');
+  await videoPage.evaluate(url => {
+    const link = document.createElement('a');
+    link.id = 'ordinary-download';
+    link.textContent = '下载普通网页文件';
+    link.href = url;
+    link.download = '普通网页文件.txt';
+    document.body.append(link);
+  }, origin + '/foreign.txt');
+  await videoPage.bringToFront();
+  await videoPage.locator('#ordinary-download').click();
+  let completedNames;
+  for (let attempt = 0; attempt < 100; attempt++) {
+    completedNames = await files();
+    if (completedNames.some(item => item.id === foreignDownload)
+        && completedNames.some(item => item.filename.endsWith('/普通网页文件.txt'))) break;
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  assert.ok(completedNames.some(item => item.filename.endsWith('/普通网页文件.txt')));
+  const foreignSaved = completedNames.find(item => item.id === foreignDownload);
+  assert.ok(foreignSaved?.filename.endsWith('/其他插件文件.txt'), JSON.stringify(foreignSaved));
+  const extensionsPage = await browser.newPage();
+  await extensionsPage.goto('chrome://extensions/');
+  const warnings = await extensionsPage.evaluate(() => new Promise(resolve => {
+    chrome.developerPrivate.getExtensionsInfo({ includeDisabled: true }, items =>
+      resolve(items.flatMap(item => item.runtimeWarnings ?? [])));
+  }));
+  assert.deepEqual(warnings, [], 'download filename listeners conflicted');
+  await extensionsPage.close();
+  console.log('另一下载扩展监听期间，视频标题、同名另存、其他插件/普通网页下载及无命名冲突警告通过。');
 
 } finally {
   releaseReplay?.();
