@@ -12,6 +12,7 @@ const jobsKey = 'download-jobs';
 const maxActiveJobs = 4;
 const maxRecentJobs = 8;
 const workerPage = chrome.runtime.getURL('download.html');
+const nativeBlobPrefix = 'blob:' + chrome.runtime.getURL('').slice(0, -1) + '/';
 const firstRefererRule = 50001;
 const jobLock = -1;
 const web = { urls: ['https://*/*', 'http://*/*'], types: ['media', 'xmlhttprequest', 'other'] };
@@ -229,14 +230,14 @@ async function clearFinishedJobs(tabId, page) {
   if (kept.length !== jobs.length) await chrome.storage.session.set({ [jobsKey]: kept });
 }
 
-chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
-  if (item.byExtensionId !== chrome.runtime.id) return;
-  getJobs().then(jobs => {
-    const job = jobs.find(job => job.nativeDownloadId === item.id)
-      ?? jobs.find(job => job.nativeDownloadId == null && job.nativeUrl === item.url);
-    suggest(job?.nativeFilename ? { filename: job.nativeFilename, conflictAction: 'uniquify' } : undefined);
-  }, () => suggest());
-  return true;
+chrome.downloads.onCreated.addListener(item => {
+  if (!item.url.startsWith(nativeBlobPrefix)) return;
+  void serialize(jobLock, async () => {
+    const job = (await getJobs()).find(job => job.nativeUrl === item.url && isActiveJob(job));
+    // Cancellation can arrive between preparing the save and this event.
+    if (!job) return chrome.downloads.cancel(item.id).catch(() => {});
+    await setJob({ ...job, nativeDownloadId: item.id });
+  }).catch(() => chrome.downloads.cancel(item.id).catch(() => {}));
 });
 
 async function setJob(job) {
@@ -270,7 +271,7 @@ async function removeRefererRules(ids) {
 
 async function finishJob(job, result) {
   await removeRefererRules(job.refererRules);
-  const { refererRules, nativeUrl, nativeFilename, ...status } = job;
+  const { refererRules, nativeUrl, nativeStartedAt, ...status } = job;
   await setJob({ ...status, ...result });
   await closeIdleWorker();
 }
@@ -357,20 +358,13 @@ async function handleWorkerMessage(message) {
     }
     await finishJob(job, result);
   } else if (message.type === 'download-native-start') {
-    const allowedBlob = message.url.startsWith('blob:' + chrome.runtime.getURL('').slice(0, -1) + '/');
-    if (!allowedBlob && !mediaUrl(message.url)) throw new Error('下载地址无效。');
-    const naming = { ...job, nativeUrl: message.url, nativeFilename: message.filename };
-    await setJob(naming);
-    const downloadId = await chrome.downloads.download({
-      url: message.url, filename: message.filename, saveAs: false, conflictAction: 'uniquify',
-    });
-    try {
-      await setJob({ ...naming, nativeDownloadId: downloadId });
-    } catch (error) {
-      await chrome.downloads.cancel(downloadId).catch(() => {});
-      throw error;
-    }
+    if (!message.url.startsWith(nativeBlobPrefix)) throw new Error('保存文件地址无效。');
+    await setJob({ ...job, nativeUrl: message.url, nativeStartedAt: Date.now() });
   } else if (message.type === 'download-native-status') {
+    if (job.nativeDownloadId == null) {
+      if (Date.now() - job.nativeStartedAt > 15000) throw new Error('浏览器未开始保存文件，请检查下载权限。');
+      return { state: 'in_progress', bytesReceived: 0, totalBytes: -1 };
+    }
     const [item] = await chrome.downloads.search({ id: job.nativeDownloadId });
     if (!item) throw new Error('浏览器下载记录已移除。');
     if (item.state === 'complete' && (!item.bytesReceived || /text\/html/i.test(item.mime))) {
